@@ -5,13 +5,17 @@
     Script orchestrateur : il appelle dans l'ordre les fonctions du module AgenceTools.
     Mission 1 : valide la configuration, les identifiants et la connectivité. Au moindre échec, arrêt (code 1)
     avant toute modification.
+    Mission 2 : crée les OU et les comptes des employés.
 .PARAMETER ConfigPath
     Chemin du fichier de configuration. Par défaut, config.json à côté de ce script.
+.EXAMPLE
+    .\Main.ps1 -WhatIf
+    Simulation : affiche ce qui serait créé, sans rien modifier dans l'AD.
 .EXAMPLE
     .\Main.ps1
     Lance l'outil avec config.json.
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [ValidateNotNullOrEmpty()]
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.json')
@@ -39,6 +43,11 @@ try {
         Write-AgenceLog "Prérequis non satisfait, arrêt du script : $($_.Exception.Message)" -Level Erreur
         exit 1
     }
+
+    # Mission 2 : provisionnement. -WhatIf est transmis explicitement, une fonction de module
+    # ne voyant pas la variable $WhatIfPreference du script
+    New-AgenceUsers -CsvPath $config.CsvEmployes -DomainDN $config.DomainDN -DomainName $config.DomainName `
+        -Server $config.DomainControllerIP -Credential $credential -WhatIf:$WhatIfPreference
 }
 catch {
     Write-AgenceLog "Erreur inattendue, arrêt du script : $($_.Exception.Message)" -Level Erreur
