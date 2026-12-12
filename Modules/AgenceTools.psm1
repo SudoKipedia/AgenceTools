@@ -183,4 +183,46 @@ function Get-AgenceCredential {
     $credential
 }
 
-Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential
+function Connect-AgenceInfra {
+    <#
+    .SYNOPSIS
+        Vérifie l'accès Active Directory puis ouvre une CimSession vers le contrôleur de domaine.
+    .DESCRIPTION
+        Interroge le domaine avec Get-ADDomain, puis ouvre une CimSession (WinRM) réutilisée pour le DNS.
+        Lève une erreur explicite si l'un des deux échoue. L'appelant doit fermer la session (Remove-CimSession).
+    .PARAMETER Server
+        Adresse IP ou nom du contrôleur de domaine.
+    .PARAMETER Credential
+        Identifiants d'un administrateur du domaine.
+    .EXAMPLE
+        $session = Connect-AgenceInfra -Server 192.168.33.10 -Credential $cred
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Server,
+
+        [Parameter(Mandatory = $true)]
+        [pscredential]$Credential
+    )
+
+    try {
+        $domaine = Get-ADDomain -Server $Server -Credential $Credential -ErrorAction Stop
+        Write-AgenceLog "Accès Active Directory validé : domaine $($domaine.DNSRoot)" -Level Succes
+    }
+    catch {
+        throw "Active Directory inaccessible sur $Server : $($_.Exception.Message)"
+    }
+
+    try {
+        $session = New-CimSession -ComputerName $Server -Credential $Credential -ErrorAction Stop
+        Write-AgenceLog "CimSession ouverte vers $Server" -Level Succes
+        $session
+    }
+    catch {
+        throw "Ouverture de la CimSession vers $Server impossible (WinRM, TrustedHosts ?) : $($_.Exception.Message)"
+    }
+}
+
+Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra
