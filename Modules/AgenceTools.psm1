@@ -47,4 +47,76 @@ function Write-AgenceLog {
     }
 }
 
-Export-ModuleMember -Function Write-AgenceLog
+function Import-AgenceConfig {
+    <#
+    .SYNOPSIS
+        Charge config.json, vérifie son contenu et renvoie la configuration avec des chemins absolus.
+    .DESCRIPTION
+        Vérifie que le fichier existe et contient un JSON valide, que les clés obligatoires sont renseignées,
+        que l'IP et le seuil disque sont valides et que les CSV référencés existent et contiennent des lignes.
+        Crée le dossier ReportDirectory s'il n'existe pas. Lève une erreur explicite au premier problème.
+        Les chemins relatifs sont résolus depuis le dossier de config.json, quel que soit le dossier courant.
+    .PARAMETER Path
+        Chemin du fichier config.json.
+    .EXAMPLE
+        $config = Import-AgenceConfig -Path .\config.json
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Fichier de configuration introuvable : $Path"
+    }
+    try {
+        $config = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "Fichier de configuration illisible ou JSON invalide ($Path) : $($_.Exception.Message)"
+    }
+
+    $cles = 'DomainControllerIP', 'DomainName', 'DomainDN', 'CredentialFile', 'CsvEmployes', 'CsvServeurs', 'ReportDirectory', 'DiskWarningThresholdGB'
+    $manquantes = @($cles | Where-Object { [string]::IsNullOrWhiteSpace($config.$_) })
+    if ($manquantes) {
+        throw "Clés absentes ou vides dans $Path : $($manquantes -join ', ')"
+    }
+    if ($config.DomainControllerIP -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or -not ($config.DomainControllerIP -as [ipaddress])) {
+        throw "DomainControllerIP n'est pas une adresse IPv4 valide : $($config.DomainControllerIP)"
+    }
+    if (($config.DiskWarningThresholdGB -as [int]) -le 0) {
+        throw "DiskWarningThresholdGB doit être un nombre entier positif : $($config.DiskWarningThresholdGB)"
+    }
+
+    $racine = Split-Path -Path (Resolve-Path -LiteralPath $Path).ProviderPath -Parent
+    foreach ($cle in 'CsvEmployes', 'CsvServeurs', 'ReportDirectory') {
+        if (-not [System.IO.Path]::IsPathRooted($config.$cle)) {
+            $config.$cle = [System.IO.Path]::GetFullPath((Join-Path $racine $config.$cle))
+        }
+    }
+    foreach ($cle in 'CsvEmployes', 'CsvServeurs') {
+        if (-not (Test-Path -LiteralPath $config.$cle -PathType Leaf)) {
+            throw "Fichier CSV introuvable ($cle) : $($config.$cle)"
+        }
+        if (-not @(Import-Csv -LiteralPath $config.$cle).Count) {
+            throw "Fichier CSV vide ($cle) : $($config.$cle)"
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $config.ReportDirectory -PathType Container)) {
+        try {
+            New-Item -Path $config.ReportDirectory -ItemType Directory -ErrorAction Stop | Out-Null
+        }
+        catch {
+            throw "Création du dossier de rapports impossible ($($config.ReportDirectory)) : $($_.Exception.Message)"
+        }
+        Write-AgenceLog "Dossier de rapports créé : $($config.ReportDirectory)"
+    }
+
+    Write-AgenceLog "Configuration validée : $Path" -Level Succes
+    $config
+}
+
+Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig
