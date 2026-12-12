@@ -443,18 +443,24 @@ function Add-AgenceDnsRecords {
 function Invoke-AgenceAudit {
     <#
     .SYNOPSIS
-        Audite les serveurs de serveurs.csv : résolution DNS, ping et ports WinRM (5985) et RDP (3389).
+        Audite les serveurs de serveurs.csv : réseau (DNS, ping, ports 5985 et 3389), puis disque et services à distance.
     .DESCRIPTION
         Pour chaque serveur, interroge explicitement le serveur DNS indiqué, teste le ping et l'ouverture
-        des ports 5985 et 3389. Renvoie un objet de résultat par serveur.
+        des ports 5985 et 3389. Sur les serveurs joignables en WinRM, ouvre une CimSession (fermée dans un
+        bloc finally) pour relever l'espace libre sur C: (statut ALERTE sous le seuil) et l'état des
+        services DNS et NTDS. Renvoie un objet de résultat par serveur.
     .PARAMETER CsvPath
         Chemin du fichier CSV des serveurs (colonnes Nom et IP).
     .PARAMETER DnsServer
         Adresse du serveur DNS à interroger (le contrôleur de domaine).
     .PARAMETER ZoneName
         Zone DNS des serveurs, par exemple quelquechose.lan.
+    .PARAMETER Credential
+        Identifiants utilisés pour l'audit à distance.
+    .PARAMETER DiskWarningThresholdGB
+        Seuil d'espace libre sur C:, en Go, sous lequel le statut disque passe à ALERTE.
     .EXAMPLE
-        Invoke-AgenceAudit -CsvPath .\Data\serveurs.csv -DnsServer 192.168.33.10 -ZoneName quelquechose.lan
+        Invoke-AgenceAudit -CsvPath .\Data\serveurs.csv -DnsServer 192.168.33.10 -ZoneName quelquechose.lan -Credential $cred -DiskWarningThresholdGB 15
     #>
     [CmdletBinding()]
     param(
@@ -468,7 +474,14 @@ function Invoke-AgenceAudit {
 
         [Parameter(Mandatory = $true)]
         [ValidateNotNullOrEmpty()]
-        [string]$ZoneName
+        [string]$ZoneName,
+
+        [Parameter(Mandatory = $true)]
+        [pscredential]$Credential,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateRange(1, 100000)]
+        [int]$DiskWarningThresholdGB
     )
 
     foreach ($serveur in Import-Csv -LiteralPath $CsvPath) {
@@ -486,6 +499,35 @@ function Invoke-AgenceAudit {
         $winrm = Test-NetConnection -ComputerName $serveur.IP -Port 5985 -InformationLevel Quiet -WarningAction SilentlyContinue
         $rdp = Test-NetConnection -ComputerName $serveur.IP -Port 3389 -InformationLevel Quiet -WarningAction SilentlyContinue
 
+        # Audit système : seulement si WinRM répond, sinon colonnes marquées "Non audité"
+        $libreGo = $statutDisque = $serviceDns = $serviceNtds = 'Non audité'
+        if ($winrm) {
+            $session = $null
+            try {
+                $session = New-CimSession -ComputerName $serveur.IP -Credential $Credential -ErrorAction Stop
+                $disque = Get-CimInstance -CimSession $session -ClassName Win32_LogicalDisk -Filter "DeviceID='C:'" -ErrorAction Stop
+                $libreGo = [math]::Round($disque.FreeSpace / 1GB, 1)
+                $statutDisque = if ($libreGo -lt $DiskWarningThresholdGB) { 'ALERTE' } else { 'OK' }
+                $services = Get-CimInstance -CimSession $session -ClassName Win32_Service -Filter "Name='DNS' OR Name='NTDS'" -ErrorAction Stop
+                $serviceDns = ($services | Where-Object { $_.Name -eq 'DNS' }).State
+                $serviceNtds = ($services | Where-Object { $_.Name -eq 'NTDS' }).State
+                if (-not $serviceDns) { $serviceDns = 'Absent' }
+                if (-not $serviceNtds) { $serviceNtds = 'Absent' }
+                if ($statutDisque -eq 'ALERTE') {
+                    Write-AgenceLog "$fqdn : $libreGo Go libres sur C:, sous le seuil de $DiskWarningThresholdGB Go" -Level Alerte
+                }
+            }
+            catch {
+                $statutDisque = 'ERREUR'
+                Write-AgenceLog "Audit système de $fqdn impossible : $($_.Exception.Message)" -Level Erreur
+            }
+            finally {
+                if ($session) {
+                    Remove-CimSession -CimSession $session
+                }
+            }
+        }
+
         [PSCustomObject]@{
             'Serveur'        = $fqdn
             'IP'             = $serveur.IP
@@ -494,6 +536,10 @@ function Invoke-AgenceAudit {
             'Ping'           = if ($ping) { 'OK' } else { 'KO' }
             'WinRM (5985)'   = if ($winrm) { 'OK' } else { 'KO' }
             'RDP (3389)'     = if ($rdp) { 'OK' } else { 'KO' }
+            'C: libre (Go)'  = $libreGo
+            'Statut disque'  = $statutDisque
+            'Service DNS'    = $serviceDns
+            'Service NTDS'   = $serviceNtds
         }
     }
 }
