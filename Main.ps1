@@ -6,6 +6,7 @@
     Mission 1 : valide la configuration, les identifiants et la connectivité. Au moindre échec, arrêt (code 1)
     avant toute modification.
     Mission 2 : crée les OU et les comptes des employés, puis les enregistrements DNS des serveurs.
+    Mission 3 : audite le réseau et les serveurs, puis écrit un rapport HTML horodaté dans ReportDirectory.
 .PARAMETER ConfigPath
     Chemin du fichier de configuration. Par défaut, config.json à côté de ce script.
 .EXAMPLE
@@ -49,6 +50,11 @@ try {
     New-AgenceUsers -CsvPath $config.CsvEmployes -DomainDN $config.DomainDN -DomainName $config.DomainName `
         -Server $config.DomainControllerIP -Credential $credential -WhatIf:$WhatIfPreference
     Add-AgenceDnsRecords -CimSession $session -CsvPath $config.CsvServeurs -ZoneName $config.DomainName -WhatIf:$WhatIfPreference
+
+    # Mission 3 : audit réseau et système, rapport HTML complet dans ReportDirectory, résumé dans la console
+    Invoke-AgenceAudit -CsvPath $config.CsvServeurs -DnsServer $config.DomainControllerIP -ZoneName $config.DomainName `
+        -Credential $credential -DiskWarningThresholdGB $config.DiskWarningThresholdGB -ReportDirectory $config.ReportDirectory |
+        Format-Table Serveur, DNS, Ping, 'WinRM (5985)', 'RDP (3389)', 'Statut disque', 'Service DNS', 'Service NTDS' -AutoSize
 }
 catch {
     Write-AgenceLog "Erreur inattendue, arrêt du script : $($_.Exception.Message)" -Level Erreur
