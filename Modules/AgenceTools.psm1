@@ -225,4 +225,43 @@ function Connect-AgenceInfra {
     }
 }
 
+function New-AgencePassword {
+    <#
+    .SYNOPSIS
+        Génère un mot de passe temporaire aléatoire conforme à la complexité Active Directory.
+    .DESCRIPTION
+        Tire les caractères avec le générateur cryptographique de .NET. Le mot de passe contient au moins
+        une majuscule, une minuscule, un chiffre et un caractère spécial. Les caractères ambigus
+        (I, l, O, 0, 1) sont exclus pour faciliter la transmission à l'employé.
+    .PARAMETER Length
+        Longueur du mot de passe, de 12 à 64 caractères.
+    .EXAMPLE
+        $motDePasse = New-AgencePassword -Length 16
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [ValidateRange(12, 64)]
+        [int]$Length = 16
+    )
+
+    $familles = 'ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#$%*+-=?@_'
+    $tous = -join $familles
+    $octets = New-Object byte[] $Length
+    $generateur = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $generateur.GetBytes($octets)
+    }
+    finally {
+        $generateur.Dispose()
+    }
+
+    # Les 4 premiers caractères garantissent une famille chacun, puis l'ordre est mélangé
+    $caracteres = for ($i = 0; $i -lt $Length; $i++) {
+        $jeu = if ($i -lt $familles.Count) { $familles[$i] } else { $tous }
+        $jeu[$octets[$i] % $jeu.Length]
+    }
+    -join ($caracteres | Sort-Object { Get-Random })
+}
+
 Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra
