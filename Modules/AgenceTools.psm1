@@ -448,7 +448,8 @@ function Invoke-AgenceAudit {
         Pour chaque serveur, interroge explicitement le serveur DNS indiqué, teste le ping et l'ouverture
         des ports 5985 et 3389. Sur les serveurs joignables en WinRM, ouvre une CimSession (fermée dans un
         bloc finally) pour relever l'espace libre sur C: (statut ALERTE sous le seuil) et l'état des
-        services DNS et NTDS. Renvoie un objet de résultat par serveur.
+        services DNS et NTDS. Exporte un rapport HTML horodaté (Audit_Agence_AAAAMMJJ_HHmm.html) dans
+        ReportDirectory, problèmes surlignés, et renvoie un objet de résultat par serveur.
     .PARAMETER CsvPath
         Chemin du fichier CSV des serveurs (colonnes Nom et IP).
     .PARAMETER DnsServer
@@ -459,8 +460,10 @@ function Invoke-AgenceAudit {
         Identifiants utilisés pour l'audit à distance.
     .PARAMETER DiskWarningThresholdGB
         Seuil d'espace libre sur C:, en Go, sous lequel le statut disque passe à ALERTE.
+    .PARAMETER ReportDirectory
+        Dossier existant où écrire le rapport HTML.
     .EXAMPLE
-        Invoke-AgenceAudit -CsvPath .\Data\serveurs.csv -DnsServer 192.168.33.10 -ZoneName quelquechose.lan -Credential $cred -DiskWarningThresholdGB 15
+        Invoke-AgenceAudit -CsvPath .\Data\serveurs.csv -DnsServer 192.168.33.10 -ZoneName quelquechose.lan -Credential $cred -DiskWarningThresholdGB 15 -ReportDirectory .\Reports
     #>
     [CmdletBinding()]
     param(
@@ -481,10 +484,14 @@ function Invoke-AgenceAudit {
 
         [Parameter(Mandatory = $true)]
         [ValidateRange(1, 100000)]
-        [int]$DiskWarningThresholdGB
+        [int]$DiskWarningThresholdGB,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Container })]
+        [string]$ReportDirectory
     )
 
-    foreach ($serveur in Import-Csv -LiteralPath $CsvPath) {
+    $resultats = foreach ($serveur in Import-Csv -LiteralPath $CsvPath) {
         $fqdn = "$($serveur.Nom).$ZoneName"
         Write-AgenceLog "Audit de $fqdn ($($serveur.IP))"
 
@@ -542,6 +549,29 @@ function Invoke-AgenceAudit {
             'Service NTDS'   = $serviceNtds
         }
     }
+
+    $fichier = Join-Path $ReportDirectory "Audit_Agence_$((Get-Date).ToString('yyyyMMdd_HHmm')).html"
+    $entete = @"
+<title>Audit agence</title>
+<style>
+  body { font-family: Segoe UI, Arial, sans-serif; margin: 20px; }
+  table { border-collapse: collapse; }
+  th, td { border: 1px solid #ccc; padding: 6px 10px; text-align: left; }
+  th { background: #2c3e50; color: #fff; }
+  .probleme { background: #f8d7da; color: #721c24; font-weight: bold; }
+</style>
+"@
+    $titre = "<h1>Audit de l'agence ($ZoneName)</h1><p>$(Get-Date -Format 'dd/MM/yyyy HH:mm'), seuil disque : $DiskWarningThresholdGB Go</p>"
+    try {
+        $html = $resultats | ConvertTo-Html -Head $entete -PreContent $titre
+        $html -replace '<td>(KO|ALERTE|ERREUR|Absent|Stopped)</td>', '<td class="probleme">$1</td>' |
+            Out-File -LiteralPath $fichier -Encoding UTF8 -ErrorAction Stop
+        Write-AgenceLog "Rapport d'audit généré : $fichier" -Level Succes
+    }
+    catch {
+        Write-AgenceLog "Écriture du rapport impossible ($fichier) : $($_.Exception.Message)" -Level Erreur
+    }
+    $resultats
 }
 
 Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra, New-AgenceUsers, Add-AgenceDnsRecords, Invoke-AgenceAudit
