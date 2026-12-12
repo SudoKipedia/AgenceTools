@@ -119,4 +119,68 @@ function Import-AgenceConfig {
     $config
 }
 
-Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig
+function Get-AgenceCredential {
+    <#
+    .SYNOPSIS
+        Renvoie les identifiants d'administration : depuis le fichier chiffré s'il existe, sinon en les demandant.
+    .DESCRIPTION
+        Si le fichier existe, il est lu avec Import-Clixml. Sinon, Get-Credential demande les identifiants,
+        puis l'outil propose de les enregistrer avec Export-Clixml. Le fichier est chiffré par DPAPI :
+        seul le même utilisateur Windows, sur le même poste, peut le relire.
+    .PARAMETER Path
+        Chemin du fichier XML d'identifiants (clé CredentialFile de config.json).
+    .PARAMETER UserName
+        Compte proposé par défaut dans la fenêtre de saisie.
+    .EXAMPLE
+        $cred = Get-AgenceCredential -Path C:\Temp\AdminCreds.xml -UserName 'quelquechose.lan\Administrateur'
+    #>
+    [CmdletBinding()]
+    [OutputType([pscredential])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path,
+
+        [ValidateNotNullOrEmpty()]
+        [string]$UserName = 'Administrateur'
+    )
+
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        try {
+            $credential = Import-Clixml -LiteralPath $Path -ErrorAction Stop
+        }
+        catch {
+            throw "Lecture de $Path impossible (fichier créé par un autre utilisateur ou un autre poste ?) : $($_.Exception.Message)"
+        }
+        if ($credential -isnot [pscredential]) {
+            throw "$Path ne contient pas d'identifiants PowerShell."
+        }
+        Write-AgenceLog "Identifiants chargés depuis $Path" -Level Succes
+        return $credential
+    }
+
+    Write-AgenceLog "Fichier d'identifiants absent ($Path) : saisie demandée"
+    try {
+        $credential = Get-Credential -UserName $UserName -Message "Identifiants d'un administrateur du domaine" -ErrorAction Stop
+    }
+    catch {
+        throw "Saisie des identifiants annulée : $($_.Exception.Message)"
+    }
+    if (-not $credential) {
+        throw 'Saisie des identifiants annulée.'
+    }
+
+    if ($PSCmdlet.ShouldContinue("Enregistrer ces identifiants dans $Path ? Ils seront chiffrés et lisibles par vous seul, sur ce poste.", 'Sauvegarde des identifiants')) {
+        try {
+            New-Item -Path (Split-Path -Path $Path -Parent) -ItemType Directory -Force -ErrorAction Stop | Out-Null
+            $credential | Export-Clixml -LiteralPath $Path -ErrorAction Stop
+            Write-AgenceLog "Identifiants enregistrés dans $Path" -Level Succes
+        }
+        catch {
+            Write-AgenceLog "Enregistrement des identifiants impossible, ils seront redemandés au prochain lancement : $($_.Exception.Message)" -Level Alerte
+        }
+    }
+    $credential
+}
+
+Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential
