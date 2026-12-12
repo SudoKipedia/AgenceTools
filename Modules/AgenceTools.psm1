@@ -440,4 +440,62 @@ function Add-AgenceDnsRecords {
     }
 }
 
-Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra, New-AgenceUsers, Add-AgenceDnsRecords
+function Invoke-AgenceAudit {
+    <#
+    .SYNOPSIS
+        Audite les serveurs de serveurs.csv : résolution DNS, ping et ports WinRM (5985) et RDP (3389).
+    .DESCRIPTION
+        Pour chaque serveur, interroge explicitement le serveur DNS indiqué, teste le ping et l'ouverture
+        des ports 5985 et 3389. Renvoie un objet de résultat par serveur.
+    .PARAMETER CsvPath
+        Chemin du fichier CSV des serveurs (colonnes Nom et IP).
+    .PARAMETER DnsServer
+        Adresse du serveur DNS à interroger (le contrôleur de domaine).
+    .PARAMETER ZoneName
+        Zone DNS des serveurs, par exemple quelquechose.lan.
+    .EXAMPLE
+        Invoke-AgenceAudit -CsvPath .\Data\serveurs.csv -DnsServer 192.168.33.10 -ZoneName quelquechose.lan
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
+        [string]$CsvPath,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$DnsServer,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ZoneName
+    )
+
+    foreach ($serveur in Import-Csv -LiteralPath $CsvPath) {
+        $fqdn = "$($serveur.Nom).$ZoneName"
+        Write-AgenceLog "Audit de $fqdn ($($serveur.IP))"
+
+        try {
+            $ipDns = (Resolve-DnsName -Name $fqdn -Server $DnsServer -Type A -DnsOnly -ErrorAction Stop |
+                Where-Object { $_.IPAddress } | Select-Object -First 1).IPAddress
+        }
+        catch {
+            $ipDns = $null
+        }
+        $ping = Test-Connection -ComputerName $serveur.IP -Count 1 -Quiet
+        $winrm = Test-NetConnection -ComputerName $serveur.IP -Port 5985 -InformationLevel Quiet -WarningAction SilentlyContinue
+        $rdp = Test-NetConnection -ComputerName $serveur.IP -Port 3389 -InformationLevel Quiet -WarningAction SilentlyContinue
+
+        [PSCustomObject]@{
+            'Serveur'        = $fqdn
+            'IP'             = $serveur.IP
+            'DNS'            = if ($ipDns) { 'OK' } else { 'KO' }
+            'IP DNS'         = $ipDns
+            'Ping'           = if ($ping) { 'OK' } else { 'KO' }
+            'WinRM (5985)'   = if ($winrm) { 'OK' } else { 'KO' }
+            'RDP (3389)'     = if ($rdp) { 'OK' } else { 'KO' }
+        }
+    }
+}
+
+Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra, New-AgenceUsers, Add-AgenceDnsRecords, Invoke-AgenceAudit
