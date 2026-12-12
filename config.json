@@ -1,0 +1,10 @@
+{
+  "DomainControllerIP": "192.168.33.10",
+  "DomainName": "quelquechose.lan",
+  "DomainDN": "DC=quelquechose,DC=lan",
+  "CredentialFile": "C:\\Temp\\AdminCreds.xml",
+  "CsvEmployes": ".\\Data\\employes.csv",
+  "CsvServeurs": ".\\Data\\serveurs.csv",
+  "ReportDirectory": ".\\Reports",
+  "DiskWarningThresholdGB": 15
+}

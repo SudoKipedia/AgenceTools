@@ -1,0 +1,11 @@
+# Identifiants exportés avec Export-Clixml : ne jamais versionner
+*.xml
+
+# Fichiers générés par l'outil
+Logs/
+Reports/
+*.html
+*.csv
+
+# Exception : les CSV d'entrée
+!Data/*.csv
