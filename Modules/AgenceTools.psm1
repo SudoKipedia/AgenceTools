@@ -264,4 +264,110 @@ function New-AgencePassword {
     -join ($caracteres | Sort-Object { Get-Random })
 }
 
-Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra
+function New-AgenceUsers {
+    <#
+    .SYNOPSIS
+        Crée les OU des départements et les comptes des employés listés dans employes.csv.
+    .DESCRIPTION
+        Vérifie les colonnes Prenom, Nom, Departement et Titre, crée une OU par département à la racine du
+        domaine, puis un compte par employé : SamAccountName au format pnom en minuscules, mot de passe
+        temporaire aléatoire affiché une seule fois dans la console (jamais journalisé), changement exigé à
+        la première connexion. Une OU ou un compte déjà présent est journalisé puis ignoré.
+        Prend en charge -WhatIf pour simuler sans rien créer.
+    .PARAMETER CsvPath
+        Chemin du fichier CSV des employés.
+    .PARAMETER DomainDN
+        Nom distinctif du domaine, par exemple DC=quelquechose,DC=lan.
+    .PARAMETER DomainName
+        Nom DNS du domaine, utilisé pour le UserPrincipalName.
+    .PARAMETER Server
+        Adresse IP ou nom du contrôleur de domaine.
+    .PARAMETER Credential
+        Identifiants d'un administrateur du domaine.
+    .EXAMPLE
+        New-AgenceUsers -CsvPath .\Data\employes.csv -DomainDN 'DC=quelquechose,DC=lan' -DomainName quelquechose.lan -Server 192.168.33.10 -Credential $cred -WhatIf
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
+        [string]$CsvPath,
+
+        [Parameter(Mandatory = $true)]
+        [ValidatePattern('^(DC=[\w-]+,)*DC=[\w-]+$')]
+        [string]$DomainDN,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$DomainName,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Server,
+
+        [Parameter(Mandatory = $true)]
+        [pscredential]$Credential
+    )
+
+    $ad = @{ Server = $Server; Credential = $Credential; ErrorAction = 'Stop' }
+    $employes = @(Import-Csv -LiteralPath $CsvPath)
+    if (-not $employes) {
+        throw "Aucun employé dans $CsvPath"
+    }
+    $manquantes = @('Prenom', 'Nom', 'Departement', 'Titre' | Where-Object { $_ -notin $employes[0].PSObject.Properties.Name })
+    if ($manquantes) {
+        throw "Colonnes absentes de $CsvPath : $($manquantes -join ', ')"
+    }
+
+    foreach ($departement in $employes.Departement | Where-Object { $_ } | Sort-Object -Unique) {
+        try {
+            if (Get-ADOrganizationalUnit -Filter "Name -eq '$departement'" -SearchBase $DomainDN -SearchScope OneLevel @ad) {
+                Write-AgenceLog "OU $departement déjà présente, ignorée"
+            }
+            elseif ($PSCmdlet.ShouldProcess("OU=$departement,$DomainDN", "Créer l'unité d'organisation")) {
+                New-ADOrganizationalUnit -Name $departement -Path $DomainDN @ad
+                Write-AgenceLog "OU $departement créée" -Level Succes
+            }
+        }
+        catch {
+            Write-AgenceLog "Échec sur l'OU $departement : $($_.Exception.Message)" -Level Erreur
+        }
+    }
+
+    foreach ($employe in $employes) {
+        if ([string]::IsNullOrWhiteSpace($employe.Prenom) -or [string]::IsNullOrWhiteSpace($employe.Nom) -or [string]::IsNullOrWhiteSpace($employe.Departement)) {
+            Write-AgenceLog "Ligne ignorée, Prenom, Nom ou Departement vide : $($employe.Prenom) $($employe.Nom)" -Level Alerte
+            continue
+        }
+        $sam = ($employe.Prenom.Substring(0, 1) + $employe.Nom).ToLower()
+        try {
+            if (Get-ADUser -Filter "SamAccountName -eq '$sam'" @ad) {
+                Write-AgenceLog "Utilisateur $sam déjà présent, ignoré"
+                continue
+            }
+            if ($PSCmdlet.ShouldProcess($sam, "Créer l'utilisateur dans OU=$($employe.Departement)")) {
+                $motDePasse = New-AgencePassword
+                New-ADUser -Name "$($employe.Prenom) $($employe.Nom)" `
+                    -GivenName $employe.Prenom `
+                    -Surname $employe.Nom `
+                    -SamAccountName $sam `
+                    -UserPrincipalName "$sam@$DomainName" `
+                    -Title $employe.Titre `
+                    -Department $employe.Departement `
+                    -Path "OU=$($employe.Departement),$DomainDN" `
+                    -AccountPassword (ConvertTo-SecureString -String $motDePasse -AsPlainText -Force) `
+                    -ChangePasswordAtLogon $true `
+                    -Enabled $true `
+                    @ad
+                Write-AgenceLog "Utilisateur $sam créé dans OU=$($employe.Departement)" -Level Succes
+                # Affiché une seule fois pour être transmis à l'employé ; volontairement absent du journal
+                Write-Host "    Mot de passe temporaire de $sam : $motDePasse" -ForegroundColor Cyan
+            }
+        }
+        catch {
+            Write-AgenceLog "Échec de la création de $sam : $($_.Exception.Message)" -Level Erreur
+        }
+    }
+}
+
+Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra, New-AgenceUsers
