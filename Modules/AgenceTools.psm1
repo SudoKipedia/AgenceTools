@@ -1,12 +1,9 @@
 ﻿<#
 .SYNOPSIS
     AgenceTools : fonctions métier de l'outil d'automatisation de l'agence régionale.
-.DESCRIPTION
-    Validation de l'environnement, authentification, provisionnement Active Directory et DNS,
-    audit réseau et système. Main.ps1 se contente d'appeler ces fonctions dans l'ordre.
 #>
 
-# Journal du jour, dans le dossier Logs à la racine du dépôt (exclu de Git)
+# Journal du jour dans Logs, à la racine du dépôt
 $script:LogFile = Join-Path (Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Logs') "AgenceTools_$((Get-Date).ToString('yyyyMMdd')).log"
 
 function Write-AgenceLog {
@@ -34,7 +31,7 @@ function Write-AgenceLog {
     $ligne = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level.ToUpper(), $Message
     Write-Host $ligne -ForegroundColor $couleurs[$Level]
 
-    # -WhatIf:$false : le journal doit être écrit même quand l'appelant est lancé en simulation
+    # Écrit même en simulation (-WhatIf)
     try {
         $dossier = Split-Path -Path $script:LogFile -Parent
         if (-not (Test-Path -LiteralPath $dossier)) {
@@ -51,11 +48,6 @@ function Import-AgenceConfig {
     <#
     .SYNOPSIS
         Charge config.json, vérifie son contenu et renvoie la configuration avec des chemins absolus.
-    .DESCRIPTION
-        Vérifie que le fichier existe et contient un JSON valide, que les clés obligatoires sont renseignées,
-        que l'IP et le seuil disque sont valides et que les CSV référencés existent et contiennent des lignes.
-        Crée le dossier ReportDirectory s'il n'existe pas. Lève une erreur explicite au premier problème.
-        Les chemins relatifs sont résolus depuis le dossier de config.json, quel que soit le dossier courant.
     .PARAMETER Path
         Chemin du fichier config.json.
     .EXAMPLE
@@ -123,10 +115,6 @@ function Get-AgenceCredential {
     <#
     .SYNOPSIS
         Renvoie les identifiants d'administration : depuis le fichier chiffré s'il existe, sinon en les demandant.
-    .DESCRIPTION
-        Si le fichier existe, il est lu avec Import-Clixml. Sinon, Get-Credential demande les identifiants,
-        puis l'outil propose de les enregistrer avec Export-Clixml. Le fichier est chiffré par DPAPI :
-        seul le même utilisateur Windows, sur le même poste, peut le relire.
     .PARAMETER Path
         Chemin du fichier XML d'identifiants (clé CredentialFile de config.json).
     .PARAMETER UserName
@@ -187,9 +175,6 @@ function Connect-AgenceInfra {
     <#
     .SYNOPSIS
         Vérifie l'accès Active Directory puis ouvre une CimSession vers le contrôleur de domaine.
-    .DESCRIPTION
-        Interroge le domaine avec Get-ADDomain, puis ouvre une CimSession (WinRM) réutilisée pour le DNS.
-        Lève une erreur explicite si l'un des deux échoue. L'appelant doit fermer la session (Remove-CimSession).
     .PARAMETER Server
         Adresse IP ou nom du contrôleur de domaine.
     .PARAMETER Credential
@@ -229,10 +214,6 @@ function New-AgencePassword {
     <#
     .SYNOPSIS
         Génère un mot de passe temporaire aléatoire conforme à la complexité Active Directory.
-    .DESCRIPTION
-        Tire les caractères avec le générateur cryptographique de .NET. Le mot de passe contient au moins
-        une majuscule, une minuscule, un chiffre et un caractère spécial. Les caractères ambigus
-        (I, l, O, 0, 1) sont exclus pour faciliter la transmission à l'employé.
     .PARAMETER Length
         Longueur du mot de passe, de 12 à 64 caractères.
     .EXAMPLE
@@ -256,7 +237,7 @@ function New-AgencePassword {
         $generateur.Dispose()
     }
 
-    # Les 4 premiers caractères garantissent une famille chacun, puis l'ordre est mélangé
+    # Un caractère de chaque famille, puis mélange
     $caracteres = for ($i = 0; $i -lt $Length; $i++) {
         $jeu = if ($i -lt $familles.Count) { $familles[$i] } else { $tous }
         $jeu[$octets[$i] % $jeu.Length]
@@ -268,12 +249,6 @@ function New-AgenceUsers {
     <#
     .SYNOPSIS
         Crée les OU des départements et les comptes des employés listés dans employes.csv.
-    .DESCRIPTION
-        Vérifie les colonnes Prenom, Nom, Departement et Titre, crée une OU par département à la racine du
-        domaine, puis un compte par employé : SamAccountName au format pnom en minuscules, mot de passe
-        temporaire aléatoire affiché une seule fois dans la console (jamais journalisé), changement exigé à
-        la première connexion. Une OU ou un compte déjà présent est journalisé puis ignoré.
-        Prend en charge -WhatIf pour simuler sans rien créer.
     .PARAMETER CsvPath
         Chemin du fichier CSV des employés.
     .PARAMETER DomainDN
@@ -360,7 +335,7 @@ function New-AgenceUsers {
                     -Enabled $true `
                     @ad
                 Write-AgenceLog "Utilisateur $sam créé dans OU=$($employe.Departement)" -Level Succes
-                # Affiché une seule fois pour être transmis à l'employé ; volontairement absent du journal
+                # Affiché une seule fois, jamais journalisé
                 Write-Host "    Mot de passe temporaire de $sam : $motDePasse" -ForegroundColor Cyan
             }
         }
@@ -374,10 +349,6 @@ function Add-AgenceDnsRecords {
     <#
     .SYNOPSIS
         Crée dans la zone DNS les enregistrements A des serveurs listés dans serveurs.csv.
-    .DESCRIPTION
-        Vérifie les colonnes Nom et IP, lit les enregistrements A existants de la zone via la CimSession,
-        puis crée ceux qui manquent. Un enregistrement déjà présent est journalisé puis ignoré ;
-        une ligne dont l'IP est invalide est signalée et ignorée. Prend en charge -WhatIf.
     .PARAMETER CimSession
         Session CIM ouverte vers le serveur DNS (contrôleur de domaine).
     .PARAMETER CsvPath
@@ -444,12 +415,6 @@ function Invoke-AgenceAudit {
     <#
     .SYNOPSIS
         Audite les serveurs de serveurs.csv : réseau (DNS, ping, ports 5985 et 3389), puis disque et services à distance.
-    .DESCRIPTION
-        Pour chaque serveur, interroge explicitement le serveur DNS indiqué, teste le ping et l'ouverture
-        des ports 5985 et 3389. Sur les serveurs joignables en WinRM, ouvre une CimSession (fermée dans un
-        bloc finally) pour relever l'espace libre sur C: (statut ALERTE sous le seuil) et l'état des
-        services DNS et NTDS. Exporte un rapport HTML horodaté (Audit_Agence_AAAAMMJJ_HHmm.html) dans
-        ReportDirectory, problèmes surlignés, et renvoie un objet de résultat par serveur.
     .PARAMETER CsvPath
         Chemin du fichier CSV des serveurs (colonnes Nom et IP).
     .PARAMETER DnsServer
@@ -506,7 +471,6 @@ function Invoke-AgenceAudit {
         $winrm = Test-NetConnection -ComputerName $serveur.IP -Port 5985 -InformationLevel Quiet -WarningAction SilentlyContinue
         $rdp = Test-NetConnection -ComputerName $serveur.IP -Port 3389 -InformationLevel Quiet -WarningAction SilentlyContinue
 
-        # Audit système : seulement si WinRM répond, sinon colonnes marquées "Non audité"
         $libreGo = $statutDisque = $serviceDns = $serviceNtds = 'Non audité'
         if ($winrm) {
             $session = $null
