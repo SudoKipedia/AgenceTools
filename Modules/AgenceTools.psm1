@@ -370,4 +370,74 @@ function New-AgenceUsers {
     }
 }
 
-Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra, New-AgenceUsers
+function Add-AgenceDnsRecords {
+    <#
+    .SYNOPSIS
+        Crée dans la zone DNS les enregistrements A des serveurs listés dans serveurs.csv.
+    .DESCRIPTION
+        Vérifie les colonnes Nom et IP, lit les enregistrements A existants de la zone via la CimSession,
+        puis crée ceux qui manquent. Un enregistrement déjà présent est journalisé puis ignoré ;
+        une ligne dont l'IP est invalide est signalée et ignorée. Prend en charge -WhatIf.
+    .PARAMETER CimSession
+        Session CIM ouverte vers le serveur DNS (contrôleur de domaine).
+    .PARAMETER CsvPath
+        Chemin du fichier CSV des serveurs.
+    .PARAMETER ZoneName
+        Zone DNS cible, par exemple quelquechose.lan.
+    .EXAMPLE
+        Add-AgenceDnsRecords -CimSession $session -CsvPath .\Data\serveurs.csv -ZoneName quelquechose.lan -WhatIf
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)]
+        [CimSession]$CimSession,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
+        [string]$CsvPath,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ZoneName
+    )
+
+    $serveurs = @(Import-Csv -LiteralPath $CsvPath)
+    if (-not $serveurs) {
+        throw "Aucun serveur dans $CsvPath"
+    }
+    $manquantes = @('Nom', 'IP' | Where-Object { $_ -notin $serveurs[0].PSObject.Properties.Name })
+    if ($manquantes) {
+        throw "Colonnes absentes de $CsvPath : $($manquantes -join ', ')"
+    }
+
+    try {
+        $existants = @(Get-DnsServerResourceRecord -ZoneName $ZoneName -RRType A -CimSession $CimSession -ErrorAction Stop)
+    }
+    catch {
+        throw "Lecture de la zone DNS $ZoneName impossible : $($_.Exception.Message)"
+    }
+
+    foreach ($serveur in $serveurs) {
+        $fqdn = "$($serveur.Nom).$ZoneName"
+        if ($serveur.Nom -notmatch '^[a-zA-Z0-9-]+$' -or $serveur.IP -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or -not ($serveur.IP -as [ipaddress])) {
+            Write-AgenceLog "Ligne ignorée, nom ou IP invalide : $($serveur.Nom) / $($serveur.IP)" -Level Alerte
+            continue
+        }
+        $existant = $existants | Where-Object { $_.HostName -eq $serveur.Nom } | Select-Object -First 1
+        if ($existant) {
+            Write-AgenceLog "Enregistrement A $fqdn déjà présent ($($existant.RecordData.IPv4Address)), ignoré"
+            continue
+        }
+        if ($PSCmdlet.ShouldProcess("$fqdn -> $($serveur.IP)", "Créer l'enregistrement A")) {
+            try {
+                Add-DnsServerResourceRecordA -Name $serveur.Nom -ZoneName $ZoneName -IPv4Address $serveur.IP -CimSession $CimSession -ErrorAction Stop
+                Write-AgenceLog "Enregistrement A $fqdn -> $($serveur.IP) créé" -Level Succes
+            }
+            catch {
+                Write-AgenceLog "Échec de la création de $fqdn : $($_.Exception.Message)" -Level Erreur
+            }
+        }
+    }
+}
+
+Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra, New-AgenceUsers, Add-AgenceDnsRecords
