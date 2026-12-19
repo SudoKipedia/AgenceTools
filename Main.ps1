@@ -24,7 +24,13 @@ $WhatIfPreference = $false
 if (-not $ConfigPath) {
     $ConfigPath = Join-Path $PSScriptRoot 'config.json'
 }
-Import-Module (Join-Path $PSScriptRoot 'Modules\AgenceTools.psm1') -Force
+try {
+    Import-Module (Join-Path $PSScriptRoot 'Modules\AgenceTools.psm1') -Force -ErrorAction Stop
+}
+catch {
+    Write-Host "Module AgenceTools introuvable ou invalide : $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
 
 $session = $null
 try {

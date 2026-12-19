@@ -92,7 +92,7 @@ function Import-AgenceConfig {
         if (-not (Test-Path -LiteralPath $config.$cle -PathType Leaf)) {
             throw "Fichier CSV introuvable ($cle) : $($config.$cle)"
         }
-        if (-not @(Import-Csv -LiteralPath $config.$cle).Count) {
+        if (-not @(Import-Csv -LiteralPath $config.$cle -ErrorAction Stop).Count) {
             throw "Fichier CSV vide ($cle) : $($config.$cle)"
         }
     }
@@ -285,7 +285,7 @@ function New-AgenceUsers {
     )
 
     $ad = @{ Server = $Server; Credential = $Credential; ErrorAction = 'Stop' }
-    $employes = @(Import-Csv -LiteralPath $CsvPath)
+    $employes = @(Import-Csv -LiteralPath $CsvPath -ErrorAction Stop)
     if (-not $employes) {
         throw "Aucun employé dans $CsvPath"
     }
@@ -372,7 +372,7 @@ function Add-AgenceDnsRecords {
         [string]$ZoneName
     )
 
-    $serveurs = @(Import-Csv -LiteralPath $CsvPath)
+    $serveurs = @(Import-Csv -LiteralPath $CsvPath -ErrorAction Stop)
     if (-not $serveurs) {
         throw "Aucun serveur dans $CsvPath"
     }
@@ -456,7 +456,7 @@ function Invoke-AgenceAudit {
         [string]$ReportDirectory
     )
 
-    $resultats = foreach ($serveur in Import-Csv -LiteralPath $CsvPath) {
+    $resultats = foreach ($serveur in Import-Csv -LiteralPath $CsvPath -ErrorAction Stop) {
         $fqdn = "$($serveur.Nom).$ZoneName"
         Write-AgenceLog "Audit de $fqdn ($($serveur.IP))"
 
@@ -467,9 +467,15 @@ function Invoke-AgenceAudit {
         catch {
             $ipDns = $null
         }
-        $ping = Test-Connection -ComputerName $serveur.IP -Count 1 -Quiet
-        $winrm = Test-NetConnection -ComputerName $serveur.IP -Port 5985 -InformationLevel Quiet -WarningAction SilentlyContinue
-        $rdp = Test-NetConnection -ComputerName $serveur.IP -Port 3389 -InformationLevel Quiet -WarningAction SilentlyContinue
+        try {
+            $ping = Test-Connection -ComputerName $serveur.IP -Count 1 -Quiet -ErrorAction Stop
+            $winrm = Test-NetConnection -ComputerName $serveur.IP -Port 5985 -InformationLevel Quiet -WarningAction SilentlyContinue -ErrorAction Stop
+            $rdp = Test-NetConnection -ComputerName $serveur.IP -Port 3389 -InformationLevel Quiet -WarningAction SilentlyContinue -ErrorAction Stop
+        }
+        catch {
+            $ping = $winrm = $rdp = $false
+            Write-AgenceLog "Tests réseau de $fqdn impossibles : $($_.Exception.Message)" -Level Erreur
+        }
 
         $libreGo = $statutDisque = $serviceDns = $serviceNtds = 'Non audité'
         if ($winrm) {
