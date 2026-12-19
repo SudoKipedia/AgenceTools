@@ -19,10 +19,14 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [ValidateNotNullOrEmpty()]
-    [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.json')
+    [string]$ConfigPath
 )
 
 $ErrorActionPreference = 'Stop'
+# Sous Windows PowerShell 5.1, $PSScriptRoot est vide dans les valeurs par défaut du bloc param
+if (-not $ConfigPath) {
+    $ConfigPath = Join-Path $PSScriptRoot 'config.json'
+}
 Import-Module (Join-Path $PSScriptRoot 'Modules\AgenceTools.psm1') -Force
 
 $session = $null
