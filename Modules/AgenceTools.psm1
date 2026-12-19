@@ -440,4 +440,138 @@ function Add-AgenceDnsRecords {
     }
 }
 
-Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra, New-AgenceUsers, Add-AgenceDnsRecords
+function Invoke-AgenceAudit {
+    <#
+    .SYNOPSIS
+        Audite les serveurs de serveurs.csv : réseau (DNS, ping, ports 5985 et 3389), puis disque et services à distance.
+    .DESCRIPTION
+        Pour chaque serveur, interroge explicitement le serveur DNS indiqué, teste le ping et l'ouverture
+        des ports 5985 et 3389. Sur les serveurs joignables en WinRM, ouvre une CimSession (fermée dans un
+        bloc finally) pour relever l'espace libre sur C: (statut ALERTE sous le seuil) et l'état des
+        services DNS et NTDS. Exporte un rapport HTML horodaté (Audit_Agence_AAAAMMJJ_HHmm.html) dans
+        ReportDirectory, problèmes surlignés, et renvoie un objet de résultat par serveur.
+    .PARAMETER CsvPath
+        Chemin du fichier CSV des serveurs (colonnes Nom et IP).
+    .PARAMETER DnsServer
+        Adresse du serveur DNS à interroger (le contrôleur de domaine).
+    .PARAMETER ZoneName
+        Zone DNS des serveurs, par exemple quelquechose.lan.
+    .PARAMETER Credential
+        Identifiants utilisés pour l'audit à distance.
+    .PARAMETER DiskWarningThresholdGB
+        Seuil d'espace libre sur C:, en Go, sous lequel le statut disque passe à ALERTE.
+    .PARAMETER ReportDirectory
+        Dossier existant où écrire le rapport HTML.
+    .EXAMPLE
+        Invoke-AgenceAudit -CsvPath .\Data\serveurs.csv -DnsServer 192.168.33.10 -ZoneName quelquechose.lan -Credential $cred -DiskWarningThresholdGB 15 -ReportDirectory .\Reports
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
+        [string]$CsvPath,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$DnsServer,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ZoneName,
+
+        [Parameter(Mandatory = $true)]
+        [pscredential]$Credential,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateRange(1, 100000)]
+        [int]$DiskWarningThresholdGB,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Container })]
+        [string]$ReportDirectory
+    )
+
+    $resultats = foreach ($serveur in Import-Csv -LiteralPath $CsvPath) {
+        $fqdn = "$($serveur.Nom).$ZoneName"
+        Write-AgenceLog "Audit de $fqdn ($($serveur.IP))"
+
+        try {
+            $ipDns = (Resolve-DnsName -Name $fqdn -Server $DnsServer -Type A -DnsOnly -ErrorAction Stop |
+                Where-Object { $_.IPAddress } | Select-Object -First 1).IPAddress
+        }
+        catch {
+            $ipDns = $null
+        }
+        $ping = Test-Connection -ComputerName $serveur.IP -Count 1 -Quiet
+        $winrm = Test-NetConnection -ComputerName $serveur.IP -Port 5985 -InformationLevel Quiet -WarningAction SilentlyContinue
+        $rdp = Test-NetConnection -ComputerName $serveur.IP -Port 3389 -InformationLevel Quiet -WarningAction SilentlyContinue
+
+        # Audit système : seulement si WinRM répond, sinon colonnes marquées "Non audité"
+        $libreGo = $statutDisque = $serviceDns = $serviceNtds = 'Non audité'
+        if ($winrm) {
+            $session = $null
+            try {
+                $session = New-CimSession -ComputerName $serveur.IP -Credential $Credential -ErrorAction Stop
+                $disque = Get-CimInstance -CimSession $session -ClassName Win32_LogicalDisk -Filter "DeviceID='C:'" -ErrorAction Stop
+                $libreGo = [math]::Round($disque.FreeSpace / 1GB, 1)
+                $statutDisque = if ($libreGo -lt $DiskWarningThresholdGB) { 'ALERTE' } else { 'OK' }
+                $services = Get-CimInstance -CimSession $session -ClassName Win32_Service -Filter "Name='DNS' OR Name='NTDS'" -ErrorAction Stop
+                $serviceDns = ($services | Where-Object { $_.Name -eq 'DNS' }).State
+                $serviceNtds = ($services | Where-Object { $_.Name -eq 'NTDS' }).State
+                if (-not $serviceDns) { $serviceDns = 'Absent' }
+                if (-not $serviceNtds) { $serviceNtds = 'Absent' }
+                if ($statutDisque -eq 'ALERTE') {
+                    Write-AgenceLog "$fqdn : $libreGo Go libres sur C:, sous le seuil de $DiskWarningThresholdGB Go" -Level Alerte
+                }
+            }
+            catch {
+                $statutDisque = 'ERREUR'
+                Write-AgenceLog "Audit système de $fqdn impossible : $($_.Exception.Message)" -Level Erreur
+            }
+            finally {
+                if ($session) {
+                    Remove-CimSession -CimSession $session
+                }
+            }
+        }
+
+        [PSCustomObject]@{
+            'Serveur'        = $fqdn
+            'IP'             = $serveur.IP
+            'DNS'            = if ($ipDns) { 'OK' } else { 'KO' }
+            'IP DNS'         = $ipDns
+            'Ping'           = if ($ping) { 'OK' } else { 'KO' }
+            'WinRM (5985)'   = if ($winrm) { 'OK' } else { 'KO' }
+            'RDP (3389)'     = if ($rdp) { 'OK' } else { 'KO' }
+            'C: libre (Go)'  = $libreGo
+            'Statut disque'  = $statutDisque
+            'Service DNS'    = $serviceDns
+            'Service NTDS'   = $serviceNtds
+        }
+    }
+
+    $fichier = Join-Path $ReportDirectory "Audit_Agence_$((Get-Date).ToString('yyyyMMdd_HHmm')).html"
+    $entete = @"
+<title>Audit agence</title>
+<style>
+  body { font-family: Segoe UI, Arial, sans-serif; margin: 20px; }
+  table { border-collapse: collapse; }
+  th, td { border: 1px solid #ccc; padding: 6px 10px; text-align: left; }
+  th { background: #2c3e50; color: #fff; }
+  .probleme { background: #f8d7da; color: #721c24; font-weight: bold; }
+</style>
+"@
+    $titre = "<h1>Audit de l'agence ($ZoneName)</h1><p>$(Get-Date -Format 'dd/MM/yyyy HH:mm'), seuil disque : $DiskWarningThresholdGB Go</p>"
+    try {
+        $html = $resultats | ConvertTo-Html -Head $entete -PreContent $titre
+        $html -replace '<td>(KO|ALERTE|ERREUR|Absent|Stopped)</td>', '<td class="probleme">$1</td>' |
+            Out-File -LiteralPath $fichier -Encoding UTF8 -ErrorAction Stop
+        Write-AgenceLog "Rapport d'audit généré : $fichier" -Level Succes
+    }
+    catch {
+        Write-AgenceLog "Écriture du rapport impossible ($fichier) : $($_.Exception.Message)" -Level Erreur
+    }
+    $resultats
+}
+
+Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra, New-AgenceUsers, Add-AgenceDnsRecords, Invoke-AgenceAudit
