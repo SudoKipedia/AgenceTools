@@ -503,7 +503,6 @@ function Invoke-AgenceAudit {
             'Serveur'        = $fqdn
             'IP'             = $serveur.IP
             'DNS'            = if ($ipDns) { 'OK' } else { 'KO' }
-            'IP DNS'         = $ipDns
             'Ping'           = if ($ping) { 'OK' } else { 'KO' }
             'WinRM (5985)'   = if ($winrm) { 'OK' } else { 'KO' }
             'RDP (3389)'     = if ($rdp) { 'OK' } else { 'KO' }
@@ -515,21 +514,8 @@ function Invoke-AgenceAudit {
     }
 
     $fichier = Join-Path $ReportDirectory "Audit_Agence_$((Get-Date).ToString('yyyyMMdd_HHmm')).html"
-    $entete = @"
-<title>Audit agence</title>
-<style>
-  body { font-family: Segoe UI, Arial, sans-serif; margin: 20px; }
-  table { border-collapse: collapse; }
-  th, td { border: 1px solid #ccc; padding: 6px 10px; text-align: left; }
-  th { background: #2c3e50; color: #fff; }
-  .probleme { background: #f8d7da; color: #721c24; font-weight: bold; }
-</style>
-"@
-    $titre = "<h1>Audit de l'agence ($ZoneName)</h1><p>$(Get-Date -Format 'dd/MM/yyyy HH:mm'), seuil disque : $DiskWarningThresholdGB Go</p>"
     try {
-        $html = $resultats | ConvertTo-Html -Head $entete -PreContent $titre
-        $html -replace '<td>(KO|ALERTE|ERREUR|Absent|Stopped)</td>', '<td class="probleme">$1</td>' |
-            Out-File -LiteralPath $fichier -Encoding UTF8 -ErrorAction Stop
+        $resultats | ConvertTo-Html -Title "Audit $ZoneName" | Out-File -LiteralPath $fichier -Encoding UTF8 -ErrorAction Stop
         Write-AgenceLog "Rapport d'audit généré : $fichier" -Level Succes
     }
     catch {
