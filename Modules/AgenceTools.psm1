@@ -1,0 +1,228 @@
+﻿<#
+.SYNOPSIS
+    AgenceTools : fonctions métier de l'outil d'automatisation de l'agence régionale.
+.DESCRIPTION
+    Validation de l'environnement, authentification, provisionnement Active Directory et DNS,
+    audit réseau et système. Main.ps1 se contente d'appeler ces fonctions dans l'ordre.
+#>
+
+# Journal du jour, dans le dossier Logs à la racine du dépôt (exclu de Git)
+$script:LogFile = Join-Path (Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'Logs') "AgenceTools_$((Get-Date).ToString('yyyyMMdd')).log"
+
+function Write-AgenceLog {
+    <#
+    .SYNOPSIS
+        Affiche un message horodaté dans la console et l'ajoute au journal Logs\AgenceTools_AAAAMMJJ.log.
+    .PARAMETER Message
+        Texte à journaliser.
+    .PARAMETER Level
+        Niveau du message : Info, Succes, Alerte ou Erreur. Il fixe la couleur dans la console.
+    .EXAMPLE
+        Write-AgenceLog -Message "Utilisateur claurent créé" -Level Succes
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Message,
+
+        [ValidateSet('Info', 'Succes', 'Alerte', 'Erreur')]
+        [string]$Level = 'Info'
+    )
+
+    $couleurs = @{ Info = 'Gray'; Succes = 'Green'; Alerte = 'Yellow'; Erreur = 'Red' }
+    $ligne = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level.ToUpper(), $Message
+    Write-Host $ligne -ForegroundColor $couleurs[$Level]
+
+    # -WhatIf:$false : le journal doit être écrit même quand l'appelant est lancé en simulation
+    try {
+        $dossier = Split-Path -Path $script:LogFile -Parent
+        if (-not (Test-Path -LiteralPath $dossier)) {
+            New-Item -Path $dossier -ItemType Directory -WhatIf:$false -ErrorAction Stop | Out-Null
+        }
+        Add-Content -LiteralPath $script:LogFile -Value $ligne -Encoding UTF8 -WhatIf:$false -ErrorAction Stop
+    }
+    catch {
+        Write-Warning "Écriture du journal impossible : $($_.Exception.Message)"
+    }
+}
+
+function Import-AgenceConfig {
+    <#
+    .SYNOPSIS
+        Charge config.json, vérifie son contenu et renvoie la configuration avec des chemins absolus.
+    .DESCRIPTION
+        Vérifie que le fichier existe et contient un JSON valide, que les clés obligatoires sont renseignées,
+        que l'IP et le seuil disque sont valides et que les CSV référencés existent et contiennent des lignes.
+        Crée le dossier ReportDirectory s'il n'existe pas. Lève une erreur explicite au premier problème.
+        Les chemins relatifs sont résolus depuis le dossier de config.json, quel que soit le dossier courant.
+    .PARAMETER Path
+        Chemin du fichier config.json.
+    .EXAMPLE
+        $config = Import-AgenceConfig -Path .\config.json
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Fichier de configuration introuvable : $Path"
+    }
+    try {
+        $config = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "Fichier de configuration illisible ou JSON invalide ($Path) : $($_.Exception.Message)"
+    }
+
+    $cles = 'DomainControllerIP', 'DomainName', 'DomainDN', 'CredentialFile', 'CsvEmployes', 'CsvServeurs', 'ReportDirectory', 'DiskWarningThresholdGB'
+    $manquantes = @($cles | Where-Object { [string]::IsNullOrWhiteSpace($config.$_) })
+    if ($manquantes) {
+        throw "Clés absentes ou vides dans $Path : $($manquantes -join ', ')"
+    }
+    if ($config.DomainControllerIP -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or -not ($config.DomainControllerIP -as [ipaddress])) {
+        throw "DomainControllerIP n'est pas une adresse IPv4 valide : $($config.DomainControllerIP)"
+    }
+    if (($config.DiskWarningThresholdGB -as [int]) -le 0) {
+        throw "DiskWarningThresholdGB doit être un nombre entier positif : $($config.DiskWarningThresholdGB)"
+    }
+
+    $racine = Split-Path -Path (Resolve-Path -LiteralPath $Path).ProviderPath -Parent
+    foreach ($cle in 'CsvEmployes', 'CsvServeurs', 'ReportDirectory') {
+        if (-not [System.IO.Path]::IsPathRooted($config.$cle)) {
+            $config.$cle = [System.IO.Path]::GetFullPath((Join-Path $racine $config.$cle))
+        }
+    }
+    foreach ($cle in 'CsvEmployes', 'CsvServeurs') {
+        if (-not (Test-Path -LiteralPath $config.$cle -PathType Leaf)) {
+            throw "Fichier CSV introuvable ($cle) : $($config.$cle)"
+        }
+        if (-not @(Import-Csv -LiteralPath $config.$cle).Count) {
+            throw "Fichier CSV vide ($cle) : $($config.$cle)"
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $config.ReportDirectory -PathType Container)) {
+        try {
+            New-Item -Path $config.ReportDirectory -ItemType Directory -ErrorAction Stop | Out-Null
+        }
+        catch {
+            throw "Création du dossier de rapports impossible ($($config.ReportDirectory)) : $($_.Exception.Message)"
+        }
+        Write-AgenceLog "Dossier de rapports créé : $($config.ReportDirectory)"
+    }
+
+    Write-AgenceLog "Configuration validée : $Path" -Level Succes
+    $config
+}
+
+function Get-AgenceCredential {
+    <#
+    .SYNOPSIS
+        Renvoie les identifiants d'administration : depuis le fichier chiffré s'il existe, sinon en les demandant.
+    .DESCRIPTION
+        Si le fichier existe, il est lu avec Import-Clixml. Sinon, Get-Credential demande les identifiants,
+        puis l'outil propose de les enregistrer avec Export-Clixml. Le fichier est chiffré par DPAPI :
+        seul le même utilisateur Windows, sur le même poste, peut le relire.
+    .PARAMETER Path
+        Chemin du fichier XML d'identifiants (clé CredentialFile de config.json).
+    .PARAMETER UserName
+        Compte proposé par défaut dans la fenêtre de saisie.
+    .EXAMPLE
+        $cred = Get-AgenceCredential -Path C:\Temp\AdminCreds.xml -UserName 'quelquechose.lan\Administrateur'
+    #>
+    [CmdletBinding()]
+    [OutputType([pscredential])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path,
+
+        [ValidateNotNullOrEmpty()]
+        [string]$UserName = 'Administrateur'
+    )
+
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        try {
+            $credential = Import-Clixml -LiteralPath $Path -ErrorAction Stop
+        }
+        catch {
+            throw "Lecture de $Path impossible (fichier créé par un autre utilisateur ou un autre poste ?) : $($_.Exception.Message)"
+        }
+        if ($credential -isnot [pscredential]) {
+            throw "$Path ne contient pas d'identifiants PowerShell."
+        }
+        Write-AgenceLog "Identifiants chargés depuis $Path" -Level Succes
+        return $credential
+    }
+
+    Write-AgenceLog "Fichier d'identifiants absent ($Path) : saisie demandée"
+    try {
+        $credential = Get-Credential -UserName $UserName -Message "Identifiants d'un administrateur du domaine" -ErrorAction Stop
+    }
+    catch {
+        throw "Saisie des identifiants annulée : $($_.Exception.Message)"
+    }
+    if (-not $credential) {
+        throw 'Saisie des identifiants annulée.'
+    }
+
+    if ($PSCmdlet.ShouldContinue("Enregistrer ces identifiants dans $Path ? Ils seront chiffrés et lisibles par vous seul, sur ce poste.", 'Sauvegarde des identifiants')) {
+        try {
+            New-Item -Path (Split-Path -Path $Path -Parent) -ItemType Directory -Force -ErrorAction Stop | Out-Null
+            $credential | Export-Clixml -LiteralPath $Path -ErrorAction Stop
+            Write-AgenceLog "Identifiants enregistrés dans $Path" -Level Succes
+        }
+        catch {
+            Write-AgenceLog "Enregistrement des identifiants impossible, ils seront redemandés au prochain lancement : $($_.Exception.Message)" -Level Alerte
+        }
+    }
+    $credential
+}
+
+function Connect-AgenceInfra {
+    <#
+    .SYNOPSIS
+        Vérifie l'accès Active Directory puis ouvre une CimSession vers le contrôleur de domaine.
+    .DESCRIPTION
+        Interroge le domaine avec Get-ADDomain, puis ouvre une CimSession (WinRM) réutilisée pour le DNS.
+        Lève une erreur explicite si l'un des deux échoue. L'appelant doit fermer la session (Remove-CimSession).
+    .PARAMETER Server
+        Adresse IP ou nom du contrôleur de domaine.
+    .PARAMETER Credential
+        Identifiants d'un administrateur du domaine.
+    .EXAMPLE
+        $session = Connect-AgenceInfra -Server 192.168.33.10 -Credential $cred
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Server,
+
+        [Parameter(Mandatory = $true)]
+        [pscredential]$Credential
+    )
+
+    try {
+        $domaine = Get-ADDomain -Server $Server -Credential $Credential -ErrorAction Stop
+        Write-AgenceLog "Accès Active Directory validé : domaine $($domaine.DNSRoot)" -Level Succes
+    }
+    catch {
+        throw "Active Directory inaccessible sur $Server : $($_.Exception.Message)"
+    }
+
+    try {
+        $session = New-CimSession -ComputerName $Server -Credential $Credential -ErrorAction Stop
+        Write-AgenceLog "CimSession ouverte vers $Server" -Level Succes
+        $session
+    }
+    catch {
+        throw "Ouverture de la CimSession vers $Server impossible (WinRM, TrustedHosts ?) : $($_.Exception.Message)"
+    }
+}
+
+Export-ModuleMember -Function Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential, Connect-AgenceInfra
