@@ -23,6 +23,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# -WhatIf ne simule que le provisionnement (Mission 2) : sinon, lancé avec powershell -File, il
+# s'appliquerait aussi au dossier de rapports, au rapport d'audit et à la fermeture des sessions
+$simulation = [bool]$WhatIfPreference
+$WhatIfPreference = $false
 # Sous Windows PowerShell 5.1, $PSScriptRoot est vide dans les valeurs par défaut du bloc param
 if (-not $ConfigPath) {
     $ConfigPath = Join-Path $PSScriptRoot 'config.json'
@@ -49,11 +53,10 @@ try {
         exit 1
     }
 
-    # Mission 2 : provisionnement. -WhatIf est transmis explicitement, une fonction de module
-    # ne voyant pas la variable $WhatIfPreference du script
+    # Mission 2 : provisionnement, seule étape qui reçoit la simulation
     New-AgenceUsers -CsvPath $config.CsvEmployes -DomainDN $config.DomainDN -DomainName $config.DomainName `
-        -Server $config.DomainControllerIP -Credential $credential -WhatIf:$WhatIfPreference
-    Add-AgenceDnsRecords -CimSession $session -CsvPath $config.CsvServeurs -ZoneName $config.DomainName -WhatIf:$WhatIfPreference
+        -Server $config.DomainControllerIP -Credential $credential -WhatIf:$simulation
+    Add-AgenceDnsRecords -CimSession $session -CsvPath $config.CsvServeurs -ZoneName $config.DomainName -WhatIf:$simulation
 
     # Mission 3 : audit réseau et système, rapport HTML complet dans ReportDirectory, résumé dans la console
     Invoke-AgenceAudit -CsvPath $config.CsvServeurs -DnsServer $config.DomainControllerIP -ZoneName $config.DomainName `
